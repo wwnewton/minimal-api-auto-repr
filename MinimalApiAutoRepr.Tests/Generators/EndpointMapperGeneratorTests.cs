@@ -62,7 +62,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("var rootGroup = global::RootGroup.Map(app);", text);
+        Assert.Contains("var rootGroup = MapGroup<global::RootGroup>(app);", text);
     }
 
     // ── Child group (BFS ordering) ─────────────────────────────────────────────
@@ -84,7 +84,7 @@ public class EndpointMapperGeneratorTests
     {
         var text = MappingsText(Run(ChildGroupSource));
 
-        Assert.Contains("var parentGroup = global::ParentGroup.Map(app);", text);
+        Assert.Contains("var parentGroup = MapGroup<global::ParentGroup>(app);", text);
     }
 
     [Fact]
@@ -92,7 +92,7 @@ public class EndpointMapperGeneratorTests
     {
         var text = MappingsText(Run(ChildGroupSource));
 
-        Assert.Contains("var childGroup = global::ChildGroup.Map(parentGroup);", text);
+        Assert.Contains("var childGroup = MapGroup<global::ChildGroup>(parentGroup);", text);
     }
 
     [Fact]
@@ -125,7 +125,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("global::MyEndpoint.Map(myGroup);", text);
+        Assert.Contains("MapEndpoint<global::MyEndpoint>(myGroup);", text);
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("global::StandaloneEndpoint.Map(app);", text);
+        Assert.Contains("MapEndpoint<global::StandaloneEndpoint>(app);", text);
     }
 
     // ── Cycle detection (MAAR001) ──────────────────────────────────────────────
@@ -203,7 +203,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("var a = global::A.Map(app);", text);
+        Assert.Contains("var a = MapGroup<global::A>(app);", text);
     }
 
     // ── Variable name deduplication ────────────────────────────────────────────
@@ -328,7 +328,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("global::QualifiedEndpoint.Map(qualifiedGroup);", text);
+        Assert.Contains("MapEndpoint<global::QualifiedEndpoint>(qualifiedGroup);", text);
     }
 
     [Fact]
@@ -344,7 +344,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("var appGroup = global::App.Map(app);", text);
+        Assert.Contains("var appGroup = MapGroup<global::App>(app);", text);
     }
 
     [Fact]
@@ -360,7 +360,7 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Contains("var classGroup = global::@class.Map(app);", text);
+        Assert.Contains("var classGroup = MapGroup<global::@class>(app);", text);
     }
 
     [Fact]
@@ -379,6 +379,6 @@ public class EndpointMapperGeneratorTests
 
         var text = MappingsText(Run(source));
 
-        Assert.Equal(1, text.Split("global::DupGroup.Map(app);", StringSplitOptions.None).Length - 1);
+        Assert.Equal(1, text.Split("MapGroup<global::DupGroup>(app);", StringSplitOptions.None).Length - 1);
     }
 }

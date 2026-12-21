@@ -16,8 +16,8 @@ public class EndpointMapperGenerator : IIncrementalGenerator
     {
         var provider = context.SyntaxProvider
             .CreateSyntaxProvider(
-                predicate: static (node, _) => node is ClassDeclarationSyntax,
-                transform: static (ctx, _) => ctx.SemanticModel.GetDeclaredSymbol((ClassDeclarationSyntax)ctx.Node) as INamedTypeSymbol)
+                predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
+                transform: static (ctx, _) => ctx.SemanticModel.GetDeclaredSymbol((TypeDeclarationSyntax)ctx.Node) as INamedTypeSymbol)
             .Where(static s => s != null)!
             .Select(static (s, _) => s!);
 
@@ -32,70 +32,79 @@ public class EndpointMapperGenerator : IIncrementalGenerator
 
     private static HashSet<ISymbol> ReportGroupCycles(SourceProductionContext spc, List<GroupInfo> groups, Dictionary<ISymbol, List<ISymbol>> children, Dictionary<ISymbol, GroupInfo> groupBySymbol)
     {
-        var indegree = new Dictionary<ISymbol, int>(SymbolEqualityComparer.Default);
+        // Peel leaves toward their parents so descendants of a cycle are not mistaken for its members.
+        var childCounts = new Dictionary<ISymbol, int>(SymbolEqualityComparer.Default);
         foreach (var g in groups)
         {
-            indegree[g.Symbol] = 0;
+            childCounts[g.Symbol] = children.TryGetValue(g.Symbol, out var childList) ? childList.Count : 0;
         }
 
-        foreach (var g in groups)
+        var queue = new Queue<ISymbol>(childCounts.Where(kv => kv.Value == 0).Select(kv => kv.Key));
+        while (queue.Count > 0)
         {
-            if (g.Parent != null && indegree.ContainsKey(g.Symbol) && groupBySymbol.ContainsKey(g.Parent))
+            var symbol = queue.Dequeue();
+            childCounts.Remove(symbol);
+            var parent = groupBySymbol[symbol].Parent;
+            if (parent != null && childCounts.TryGetValue(parent, out var count))
             {
-                indegree[g.Symbol]++;
+                childCounts[parent] = count - 1;
+                if (count == 1)
+                {
+                    queue.Enqueue(parent);
+                }
             }
         }
 
-        var q = new Queue<ISymbol>(indegree.Where(kv => kv.Value == 0).Select(kv => kv.Key));
-        int processed = 0;
-        while (q.Count > 0)
+        var affectedGroups = new HashSet<ISymbol>(childCounts.Keys, SymbolEqualityComparer.Default);
+        if (affectedGroups.Count == 0)
         {
-            var s = q.Dequeue();
-            processed++;
-            if (children.TryGetValue(s, out var ch))
+            return affectedGroups;
+        }
+
+        var cycleDiagnostic = new DiagnosticDescriptor(
+            "MAAR001",
+            "IGroupEndpoint parent cycle",
+            "IGroupEndpoint parent cycle detected: '{0}' is in a cycle of parent references",
+            "Generator",
+            DiagnosticSeverity.Warning,
+            true);
+        var descendantDiagnostic = new DiagnosticDescriptor(
+            "MAAR006",
+            "IGroupEndpoint depends on a parent cycle",
+            "Group '{0}' depends on a parent cycle. Group mapping was skipped.",
+            "Generator",
+            DiagnosticSeverity.Warning,
+            true);
+
+        foreach (var group in groups.Where(g => childCounts.ContainsKey(g.Symbol)))
+        {
+            var symbol = group.Symbol;
+            spc.ReportDiagnostic(Diagnostic.Create(cycleDiagnostic, symbol.Locations.FirstOrDefault(), symbol.ToDisplayString()));
+            queue.Enqueue(symbol);
+        }
+
+        while (queue.Count > 0)
+        {
+            if (children.TryGetValue(queue.Dequeue(), out var childList))
             {
-                foreach (var c in ch)
+                foreach (var child in childList)
                 {
-                    indegree[c]--;
-                    if (indegree[c] == 0)
+                    if (affectedGroups.Add(child))
                     {
-                        q.Enqueue(c);
+                        spc.ReportDiagnostic(Diagnostic.Create(descendantDiagnostic, child.Locations.FirstOrDefault(), child.ToDisplayString()));
+                        queue.Enqueue(child);
                     }
                 }
             }
         }
 
-        var cycleNodes = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-        if (processed != groups.Count)
-        {
-            foreach (var node in indegree.Where(kv => kv.Value > 0).Select(kv => kv.Key))
-            {
-                cycleNodes.Add(node);
-            }
-
-            var desc = new DiagnosticDescriptor(
-                "MAAR001",
-                "IGroupEndpoint parent cycle",
-                "IGroupEndpoint parent cycle detected: '{0}' is in a cycle of parent references",
-                "Generator",
-                DiagnosticSeverity.Warning,
-                true);
-            foreach (var sym in cycleNodes)
-            {
-                spc.ReportDiagnostic(Diagnostic.Create(desc, sym.Locations.FirstOrDefault(), sym.ToDisplayString()));
-            }
-        }
-
-        return cycleNodes;
+        return affectedGroups;
     }
 
     private static void Generate(SourceProductionContext spc, Compilation compilation, ImmutableArray<INamedTypeSymbol> types)
     {
         var groups = new List<GroupInfo>();
         var endpoints = new List<EndpointInfo>();
-
-        var endpointRouteBuilderSymbol = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Builder.IEndpointRouteBuilder")
-            ?? compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Routing.IEndpointRouteBuilder");
 
         var groupEndpointInterfaceSymbol = compilation.GetTypeByMetadataName("MinimalApiAutoRepr.Generated.IGroupEndpoint");
         var genericGroupEndpointInterfaceSymbol = compilation.GetTypeByMetadataName("MinimalApiAutoRepr.Generated.IGroupEndpoint`1");
@@ -107,7 +116,6 @@ public class EndpointMapperGenerator : IIncrementalGenerator
             types,
             groups,
             endpoints,
-            endpointRouteBuilderSymbol,
             groupEndpointInterfaceSymbol,
             genericGroupEndpointInterfaceSymbol,
             endpointInterfaceSymbol,
@@ -127,9 +135,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
         sb.AppendLine();
         sb.AppendLine("namespace MinimalApiAutoRepr.Generated;");
         sb.AppendLine();
-        sb.AppendLine("using System;");
-        sb.AppendLine("using Microsoft.AspNetCore.Builder;");
-        sb.AppendLine("using Microsoft.AspNetCore.Routing;");
+        sb.AppendLine("using global::Microsoft.AspNetCore.Routing;");
         sb.AppendLine();
         sb.AppendLine("public static class GeneratedEndpointMappings");
         sb.AppendLine("{");
@@ -139,20 +145,25 @@ public class EndpointMapperGenerator : IIncrementalGenerator
         var groupBySymbol = groups.ToDictionary(g => (ISymbol)g.Symbol, SymbolEqualityComparer.Default);
         var children = BuildChildrenMap(groups);
 
-        // Detect cycles among IGroupEndpoint parent relationships and report diagnostics
-        var cycleNodes = ReportGroupCycles(spc, groups, children, groupBySymbol);
-        var groupsWithMissingParent = ReportMissingGroupParents(spc, groups, groupBySymbol);
-
-        var excludedGroups = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-        excludedGroups.UnionWith(cycleNodes);
-        excludedGroups.UnionWith(groupsWithMissingParent);
+        var excludedGroups = ReportGroupCycles(spc, groups, children, groupBySymbol);
+        excludedGroups.UnionWith(ReportMissingGroupParents(spc, groups, groupBySymbol));
 
         var groupVarByType = EmitGroups(sb, groups, children, groupBySymbol, excludedGroups);
 
-        EmitEndpoints(spc, sb, endpoints, groupVarByType, excludedGroups);
+        var emittedEndpoint = EmitEndpoints(spc, sb, endpoints, groupVarByType);
 
         sb.AppendLine("        return app;");
         sb.AppendLine("    }");
+        if (groupVarByType.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("    private static IEndpointRouteBuilder MapGroup<T>(IEndpointRouteBuilder app) where T : IGroupEndpoint => T.Map(app);");
+        }
+        if (emittedEndpoint)
+        {
+            sb.AppendLine();
+            sb.AppendLine("    private static void MapEndpoint<T>(IEndpointRouteBuilder app) where T : IEndpoint => T.Map(app);");
+        }
         sb.AppendLine("}");
 
         spc.AddSource("GeneratedEndpointMappings.g.cs", sb.ToString());
@@ -190,22 +201,36 @@ public class EndpointMapperGenerator : IIncrementalGenerator
         IEnumerable<INamedTypeSymbol> types,
         List<GroupInfo> groups,
         List<EndpointInfo> endpoints,
-        INamedTypeSymbol? endpointRouteBuilderSymbol,
         INamedTypeSymbol? groupEndpointInterfaceSymbol,
         INamedTypeSymbol? genericGroupEndpointInterfaceSymbol,
         INamedTypeSymbol? endpointInterfaceSymbol,
         INamedTypeSymbol? genericEndpointInterfaceSymbol)
     {
-        // Discover groups and endpoints by implemented interfaces from the generated IEndpoint/IGroupEndpoint types.
+        var groupMap = groupEndpointInterfaceSymbol?.GetMembers("Map").OfType<IMethodSymbol>().SingleOrDefault();
+        var endpointMap = endpointInterfaceSymbol?.GetMembers("Map").OfType<IMethodSymbol>().SingleOrDefault();
         foreach (var symbol in types)
         {
-            if (symbol.TypeKind == TypeKind.Interface)
+            if (symbol.TypeKind != TypeKind.Class)
             {
                 continue;
             }
 
-            // Detect group implementations (IGroupEndpoint or IGroupEndpoint<TParent>)
-            if (ImplementsInterface(symbol, groupEndpointInterfaceSymbol))
+            var isGroup = ImplementsInterface(symbol, groupEndpointInterfaceSymbol);
+            var isEndpoint = ImplementsInterface(symbol, endpointInterfaceSymbol);
+            if ((isGroup || isEndpoint) && symbol.IsGenericType)
+            {
+                var descriptor = new DiagnosticDescriptor(
+                    "MAAR005",
+                    "Open generic mapping type",
+                    "Type '{0}' has unbound type parameters. Mapping was skipped.",
+                    "Generator",
+                    DiagnosticSeverity.Warning,
+                    true);
+                spc.ReportDiagnostic(Diagnostic.Create(descriptor, symbol.Locations.FirstOrDefault(), symbol.ToDisplayString()));
+                continue;
+            }
+
+            if (isGroup)
             {
                 INamedTypeSymbol? parent = null;
                 var genericGroup = symbol.AllInterfaces.FirstOrDefault(i =>
@@ -217,7 +242,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
                     parent = arg;
                 }
 
-                if (TryGetValidMapMethod(symbol, endpointRouteBuilderSymbol, requireNonVoidReturn: true, out _))
+                if (HasMapImplementation(symbol, groupMap))
                 {
                     groups.Add(new GroupInfo(symbol, parent));
                 }
@@ -227,8 +252,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
                 }
             }
 
-            // Detect endpoints (IEndpoint or IEndpoint<TGroup>)
-            if (ImplementsInterface(symbol, endpointInterfaceSymbol))
+            if (isEndpoint)
             {
                 INamedTypeSymbol? groupType = null;
                 var genericEndpoint = symbol.AllInterfaces.FirstOrDefault(i =>
@@ -240,8 +264,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
                     groupType = eag;
                 }
 
-                // Find static Map method; if not present skip the endpoint
-                if (TryGetValidMapMethod(symbol, endpointRouteBuilderSymbol, requireNonVoidReturn: false, out var mapMethod))
+                if (HasMapImplementation(symbol, endpointMap))
                 {
                     endpoints.Add(new EndpointInfo(symbol, groupType));
                 }
@@ -265,49 +288,17 @@ public class EndpointMapperGenerator : IIncrementalGenerator
             || SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, interfaceSymbol));
     }
 
-    private static bool TryGetValidMapMethod(INamedTypeSymbol symbol, INamedTypeSymbol? endpointRouteBuilderSymbol, bool requireNonVoidReturn, out IMethodSymbol? mapMethod)
-    {
-        mapMethod = symbol
-            .GetMembers()
-            .OfType<IMethodSymbol>()
-            .FirstOrDefault(m =>
-                m.Name == "Map"
-                && m.IsStatic
-                && m.Parameters.Length == 1
-                && !m.Parameters[0].IsParams
-                && !m.Parameters[0].IsOptional
-                && (!requireNonVoidReturn || m.ReturnsVoid == false));
-
-        if (mapMethod == null)
-        {
-            return false;
-        }
-
-        if (endpointRouteBuilderSymbol == null)
-        {
-            return true;
-        }
-
-        var parameterType = mapMethod.Parameters[0].Type;
-        if (SymbolEqualityComparer.Default.Equals(parameterType, endpointRouteBuilderSymbol))
-        {
-            return true;
-        }
-
-        if (parameterType is INamedTypeSymbol namedParameterType)
-        {
-            return namedParameterType.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, endpointRouteBuilderSymbol));
-        }
-
-        return false;
-    }
+    private static bool HasMapImplementation(INamedTypeSymbol symbol, IMethodSymbol? contract) =>
+        contract != null
+        && symbol.FindImplementationForInterfaceMember(contract) is IMethodSymbol implementation
+        && SymbolEqualityComparer.Default.Equals(implementation.ContainingType, symbol);
 
     private static void ReportInvalidMapMethod(SourceProductionContext spc, INamedTypeSymbol symbol, string interfaceName)
     {
         var desc = new DiagnosticDescriptor(
             "MAAR002",
             "Invalid static Map method",
-            "Type '{0}' implements '{1}' but does not expose a valid static Map method accepting a single IEndpointRouteBuilder-compatible parameter and returning a value.",
+            "Type '{0}' does not declare the static Map implementation required by '{1}'. Mapping was skipped.",
             "Generator",
             DiagnosticSeverity.Warning,
             true);
@@ -408,7 +399,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
 
             // Invoke the group's static Map method with the parent builder and capture the returned builder
             var containingGroup = ginfo.Symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            sb.AppendLine($"        var {varName} = {containingGroup}.Map({parentVar});");
+            sb.AppendLine($"        var {varName} = MapGroup<{containingGroup}>({parentVar});");
 
             // No further group-level Map invocation required; groups implement their mapping in their Map method
 
@@ -436,7 +427,7 @@ public class EndpointMapperGenerator : IIncrementalGenerator
         return groupVarByType;
     }
 
-    private static void EmitEndpoints(SourceProductionContext spc, StringBuilder sb, List<EndpointInfo> endpoints, Dictionary<ISymbol, string> groupVarByType, HashSet<ISymbol> excludedGroups)
+    private static bool EmitEndpoints(SourceProductionContext spc, StringBuilder sb, List<EndpointInfo> endpoints, Dictionary<ISymbol, string> groupVarByType)
     {
         var groupedEndpointSkippedDesc = new DiagnosticDescriptor(
             "MAAR004",
@@ -446,12 +437,13 @@ public class EndpointMapperGenerator : IIncrementalGenerator
             DiagnosticSeverity.Warning,
             true);
 
+        var emitted = false;
         foreach (var ep in endpoints)
         {
             var target = "app";
             if (ep.GroupType != null)
             {
-                if (!excludedGroups.Contains(ep.GroupType) && groupVarByType.TryGetValue(ep.GroupType, out var gv))
+                if (groupVarByType.TryGetValue(ep.GroupType, out var gv))
                 {
                     target = gv;
                 }
@@ -468,8 +460,11 @@ public class EndpointMapperGenerator : IIncrementalGenerator
 
             var containing = ep.Symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             // Call the endpoint's static Map method, passing the parent (group route builder or app)
-            sb.AppendLine($"        {containing}.Map({target});");
+            sb.AppendLine($"        MapEndpoint<{containing}>({target});");
+            emitted = true;
         }
+
+        return emitted;
     }
 
     private static string ToCamelCase(string s)
