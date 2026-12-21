@@ -11,12 +11,12 @@ public class EndpointInterfaceGenerator : IIncrementalGenerator
         namespace MinimalApiAutoRepr.Generated;
         public interface IEndpoint
         {
-            public static abstract void Map(IEndpointRouteBuilder app);
+            public static abstract void Map(global::Microsoft.AspNetCore.Routing.IEndpointRouteBuilder app);
         }
 
         public interface IGroupEndpoint
         {
-            public static abstract IEndpointRouteBuilder Map(IEndpointRouteBuilder app);
+            public static abstract global::Microsoft.AspNetCore.Routing.IEndpointRouteBuilder Map(global::Microsoft.AspNetCore.Routing.IEndpointRouteBuilder app);
         }
 
         public interface IGroupEndpoint<TParentGroup> : IGroupEndpoint where TParentGroup : IGroupEndpoint
